@@ -163,27 +163,15 @@ void FileSystemTimeoutRetryWrapper::RemoveFiles(const vector<string> &filenames,
 	inner_filesystem->RemoveFiles(filenames, &timeout_retry_opener);
 }
 
-vector<OpenFileInfo> FileSystemTimeoutRetryWrapper::Glob(const string &path, FileOpener *opener) {
-	if (opener) {
-		TimeoutRetryFileOpener timeout_retry_opener(*opener, HttpfsOperationType::LIST);
-		auto result = inner_filesystem->Glob(path, FileGlobOptions::ALLOW_EMPTY, &timeout_retry_opener);
-		return result->GetAllFiles();
-	}
-	DatabaseFileOpener database_opener(db);
-	TimeoutRetryFileOpener timeout_retry_opener(database_opener, HttpfsOperationType::LIST);
-	auto result = inner_filesystem->Glob(path, FileGlobOptions::ALLOW_EMPTY, &timeout_retry_opener);
-	return result->GetAllFiles();
-}
-
 namespace {
 
-//! The files of a glob of the wrapped file system, listed as they are needed - with the timeouts of a listing. It owns
-//! the openers the wrapped glob lists with, as that glob can list more files whenever it is read.
+//! The files of a glob of the wrapped file system, listed lazily with the listing timeouts. It owns the openers, as the
+//! wrapped glob lists more files with them whenever it is read.
 class TimeoutRetryGlobResult : public LazyMultiFileList {
 public:
 	TimeoutRetryGlobResult(FileSystem &inner_filesystem, const string &path, const FileGlobInput &input,
 	                       optional_ptr<FileOpener> opener, DatabaseInstance &db)
-	    : LazyMultiFileList(opener ? FileOpener::TryGetClientContext(opener) : nullptr) {
+	    : LazyMultiFileList(FileOpener::TryGetClientContext(opener)) {
 		if (!opener) {
 			database_opener = make_uniq<DatabaseFileOpener>(db);
 			opener = database_opener.get();
@@ -201,7 +189,6 @@ protected:
 			return false;
 		}
 		expanded_files.push_back(std::move(file));
-		// and the files that are already listed
 		scan_state.scan_type = MultiFileListScanType::FETCH_IF_AVAILABLE;
 		while (inner_list->Scan(scan_state, file)) {
 			expanded_files.push_back(std::move(file));
@@ -221,10 +208,14 @@ private:
 unique_ptr<MultiFileList> FileSystemTimeoutRetryWrapper::GlobFilesExtended(const string &path,
                                                                            const FileGlobInput &input,
                                                                            optional_ptr<FileOpener> opener) {
-	// Like Glob, an empty result is left to the caller to report
+	// an empty result is reported by the caller
 	FileGlobInput inner_input(FileGlobOptions::ALLOW_EMPTY, input.extension);
 	inner_input.directory_filter = input.directory_filter;
 	return make_uniq<TimeoutRetryGlobResult>(*inner_filesystem, path, inner_input, opener, db);
+}
+
+vector<OpenFileInfo> FileSystemTimeoutRetryWrapper::Glob(const string &path, FileOpener *opener) {
+	return GlobFilesExtended(path, FileGlobOptions::ALLOW_EMPTY, opener)->GetAllFiles();
 }
 
 //===--------------------------------------------------------------------===//
