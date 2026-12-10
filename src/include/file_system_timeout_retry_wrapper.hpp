@@ -79,6 +79,12 @@ public:
 
 	// Glob operations
 	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override;
+	//! Passes the glob input - such as the folders the glob can skip - on to the wrapped file system
+	unique_ptr<MultiFileList> GlobFilesExtended(const string &path, const FileGlobInput &input,
+	                                            optional_ptr<FileOpener> opener) override;
+	bool SupportsGlobExtended() const override {
+		return true;
+	}
 
 	// Subsystem operations
 	void RegisterSubSystem(unique_ptr<FileSystem> sub_fs) override;

@@ -175,6 +175,58 @@ vector<OpenFileInfo> FileSystemTimeoutRetryWrapper::Glob(const string &path, Fil
 	return result->GetAllFiles();
 }
 
+namespace {
+
+//! The files of a glob of the wrapped file system, listed as they are needed - with the timeouts of a listing. It owns
+//! the openers the wrapped glob lists with, as that glob can list more files whenever it is read.
+class TimeoutRetryGlobResult : public LazyMultiFileList {
+public:
+	TimeoutRetryGlobResult(FileSystem &inner_filesystem, const string &path, const FileGlobInput &input,
+	                       optional_ptr<FileOpener> opener, DatabaseInstance &db)
+	    : LazyMultiFileList(opener ? FileOpener::TryGetClientContext(opener) : nullptr) {
+		if (!opener) {
+			database_opener = make_uniq<DatabaseFileOpener>(db);
+			opener = database_opener.get();
+		}
+		timeout_retry_opener = make_uniq<TimeoutRetryFileOpener>(*opener, HttpfsOperationType::LIST);
+		inner_list = inner_filesystem.Glob(path, input, timeout_retry_opener.get());
+		inner_list->InitializeScan(scan_state);
+	}
+
+protected:
+	bool ExpandNextPath() const override {
+		OpenFileInfo file;
+		scan_state.scan_type = MultiFileListScanType::ALWAYS_FETCH;
+		if (!inner_list->Scan(scan_state, file)) {
+			return false;
+		}
+		expanded_files.push_back(std::move(file));
+		// and the files that are already listed
+		scan_state.scan_type = MultiFileListScanType::FETCH_IF_AVAILABLE;
+		while (inner_list->Scan(scan_state, file)) {
+			expanded_files.push_back(std::move(file));
+		}
+		return true;
+	}
+
+private:
+	unique_ptr<DatabaseFileOpener> database_opener;
+	unique_ptr<TimeoutRetryFileOpener> timeout_retry_opener;
+	unique_ptr<MultiFileList> inner_list;
+	mutable MultiFileListScanData scan_state;
+};
+
+} // namespace
+
+unique_ptr<MultiFileList> FileSystemTimeoutRetryWrapper::GlobFilesExtended(const string &path,
+                                                                           const FileGlobInput &input,
+                                                                           optional_ptr<FileOpener> opener) {
+	// Like Glob, an empty result is left to the caller to report
+	FileGlobInput inner_input(FileGlobOptions::ALLOW_EMPTY, input.extension);
+	inner_input.directory_filter = input.directory_filter;
+	return make_uniq<TimeoutRetryGlobResult>(*inner_filesystem, path, inner_input, opener, db);
+}
+
 //===--------------------------------------------------------------------===//
 // Delegate to internal filesystem
 //===--------------------------------------------------------------------===//
