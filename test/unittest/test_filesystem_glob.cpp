@@ -58,6 +58,9 @@ public:
 	uint64_t GetGlobExtendedInvocation() const {
 		return glob_extended_invocation;
 	}
+	const shared_ptr<GlobDirectoryFilter> &GetLastDirectoryFilter() const {
+		return last_directory_filter;
+	}
 
 	string GetName() const override {
 		return "mock_with_extended_glob";
@@ -71,6 +74,7 @@ protected:
 	unique_ptr<MultiFileList> GlobFilesExtended(const string &path, const FileGlobInput &input,
 	                                            optional_ptr<FileOpener> opener) override {
 		++glob_extended_invocation;
+		last_directory_filter = input.directory_filter;
 		return make_uniq<SimpleMultiFileList>(std::move(extended_glob_results));
 	}
 
@@ -78,6 +82,14 @@ private:
 	uint64_t glob_invocation = 0;
 	uint64_t glob_extended_invocation = 0;
 	vector<OpenFileInfo> extended_glob_results;
+	shared_ptr<GlobDirectoryFilter> last_directory_filter;
+};
+
+class SkipNothingFilter : public GlobDirectoryFilter {
+public:
+	bool MayContainMatches(const string &directory) const override {
+		return true;
+	}
 };
 } // namespace
 
@@ -124,4 +136,25 @@ TEST_CASE("Test Glob uses GlobFilesExtended", "[glob test]") {
 	REQUIRE(results.size() == 2);
 	REQUIRE(results[0].path == "s3://bucket/snapshots/file1.parquet");
 	REQUIRE(results[1].path == "s3://bucket/snapshots/file2.parquet");
+}
+
+TEST_CASE("Test GlobFilesExtended passes the directory filter on", "[glob test]") {
+	DBConfig config;
+	DuckDB db(nullptr, &config);
+	DatabaseInstance &db_instance = *db.instance;
+
+	auto mock_filesystem = make_uniq<MockFileSystemWithExtendedGlob>();
+	auto *mock_ptr = mock_filesystem.get();
+	vector<OpenFileInfo> glob_results;
+	glob_results.emplace_back(OpenFileInfo("s3://bucket/logs/2026/file1.json"));
+	mock_filesystem->SetExtendedGlobResults(std::move(glob_results));
+
+	auto wrapper = make_uniq<FileSystemTimeoutRetryWrapper>(std::move(mock_filesystem), db_instance);
+	FileGlobInput input(FileGlobOptions::DISALLOW_EMPTY);
+	input.directory_filter = make_shared_ptr<SkipNothingFilter>();
+	auto results = wrapper->GlobFilesExtended("s3://bucket/logs/*/*.json", input, nullptr)->GetAllFiles();
+	REQUIRE(mock_ptr->GetGlobExtendedInvocation() == 1);
+	REQUIRE(mock_ptr->GetLastDirectoryFilter() == input.directory_filter);
+	REQUIRE(results.size() == 1);
+	REQUIRE(results[0].path == "s3://bucket/logs/2026/file1.json");
 }
