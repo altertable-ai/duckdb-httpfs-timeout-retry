@@ -163,16 +163,59 @@ void FileSystemTimeoutRetryWrapper::RemoveFiles(const vector<string> &filenames,
 	inner_filesystem->RemoveFiles(filenames, &timeout_retry_opener);
 }
 
-vector<OpenFileInfo> FileSystemTimeoutRetryWrapper::Glob(const string &path, FileOpener *opener) {
-	if (opener) {
-		TimeoutRetryFileOpener timeout_retry_opener(*opener, HttpfsOperationType::LIST);
-		auto result = inner_filesystem->Glob(path, FileGlobOptions::ALLOW_EMPTY, &timeout_retry_opener);
-		return result->GetAllFiles();
+namespace {
+
+//! The files of a glob of the wrapped file system, listed lazily with the listing timeouts. It owns the openers, as the
+//! wrapped glob lists more files with them whenever it is read.
+class TimeoutRetryGlobResult : public LazyMultiFileList {
+public:
+	TimeoutRetryGlobResult(FileSystem &inner_filesystem, const string &path, const FileGlobInput &input,
+	                       optional_ptr<FileOpener> opener, DatabaseInstance &db)
+	    : LazyMultiFileList(FileOpener::TryGetClientContext(opener)) {
+		if (!opener) {
+			database_opener = make_uniq<DatabaseFileOpener>(db);
+			opener = database_opener.get();
+		}
+		timeout_retry_opener = make_uniq<TimeoutRetryFileOpener>(*opener, HttpfsOperationType::LIST);
+		inner_list = inner_filesystem.Glob(path, input, timeout_retry_opener.get());
+		inner_list->InitializeScan(scan_state);
 	}
-	DatabaseFileOpener database_opener(db);
-	TimeoutRetryFileOpener timeout_retry_opener(database_opener, HttpfsOperationType::LIST);
-	auto result = inner_filesystem->Glob(path, FileGlobOptions::ALLOW_EMPTY, &timeout_retry_opener);
-	return result->GetAllFiles();
+
+protected:
+	bool ExpandNextPath() const override {
+		OpenFileInfo file;
+		scan_state.scan_type = MultiFileListScanType::ALWAYS_FETCH;
+		if (!inner_list->Scan(scan_state, file)) {
+			return false;
+		}
+		expanded_files.push_back(std::move(file));
+		scan_state.scan_type = MultiFileListScanType::FETCH_IF_AVAILABLE;
+		while (inner_list->Scan(scan_state, file)) {
+			expanded_files.push_back(std::move(file));
+		}
+		return true;
+	}
+
+private:
+	unique_ptr<DatabaseFileOpener> database_opener;
+	unique_ptr<TimeoutRetryFileOpener> timeout_retry_opener;
+	unique_ptr<MultiFileList> inner_list;
+	mutable MultiFileListScanData scan_state;
+};
+
+} // namespace
+
+unique_ptr<MultiFileList> FileSystemTimeoutRetryWrapper::GlobFilesExtended(const string &path,
+                                                                           const FileGlobInput &input,
+                                                                           optional_ptr<FileOpener> opener) {
+	// an empty result is reported by the caller
+	FileGlobInput inner_input(FileGlobOptions::ALLOW_EMPTY, input.extension);
+	inner_input.directory_filter = input.directory_filter;
+	return make_uniq<TimeoutRetryGlobResult>(*inner_filesystem, path, inner_input, opener, db);
+}
+
+vector<OpenFileInfo> FileSystemTimeoutRetryWrapper::Glob(const string &path, FileOpener *opener) {
+	return GlobFilesExtended(path, FileGlobOptions::ALLOW_EMPTY, opener)->GetAllFiles();
 }
 
 //===--------------------------------------------------------------------===//
